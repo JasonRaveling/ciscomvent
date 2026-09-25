@@ -18,7 +18,7 @@ Cisco Secure Client in tunnel-all mode pulls your Docker bridge subnets into the
 so `curl localhost:8080` connects and then hangs. ciscomvent puts those subnets back on
 their bridge using a routing table of its own (table 150, selected by an `ip rule` at
 priority 100) plus narrow `INPUT`/`OUTPUT` accepts, and re-applies both every time the
-client rebuilds its routes.
+client rebuilds its routes or buries the accepts under its own firewall chains.
 
 ```bash
 sudo env PYTHONPATH=src python3 -m ciscomvent install  # deploy, put `ciscomvent` on PATH
@@ -141,6 +141,17 @@ approval, since cleaning up after ourselves needs none. Desired state is deliber
 *not* conditioned on whether a scope is captured: applying the fix makes a captured scope
 look healthy, so gating on the diagnosis would have the daemon tear down its own routes
 and flap forever. The predicate is tunnel up, scope enabled, device live.
+
+The accepts only work above Cisco's chains, and Secure Client puts its jumps back on top
+every time it re-establishes the tunnel, including the silent reconnect after a Wi-Fi
+roam, which keeps the tunnel address and so is not a new session. An accept therefore
+counts only while it sits above every rule ciscomvent does not own. When one does not,
+the daemon moves the scope's accepts back to line 1 and logs what was above them. That
+repair is not gated on approval either. Only root or an approved session can have
+installed the claim the accepts belong to, and they admit nothing the claim does not, so
+a daemon restart, which forgets session approvals, does not leave a working claim broken
+until someone answers a prompt. Nothing watches netfilter itself: the reconnect's route
+churn triggers the reconcile, and the 60s resync is the backstop.
 
 ## Configuration
 
@@ -278,8 +289,17 @@ and documented as losing.
 was measured as unnecessary, and that was wrong: it generalised from one VPN session.
 Secure Client rebuilds its chains on connect, and a *fresh* connect drops bridge traffic
 where an established session's ruleset did not. So the accepts are part of the fix, and
-are reconciled continuously because the client rebuilds them away: routing can be
-entirely in sync while the rules that make it usable have been wiped.
+are reconciled continuously because the client rebuilds its chains on top of them:
+routing can be entirely in sync while the rules that make it usable decide nothing.
+
+**Present is not in effect.** Reconciling the accepts first meant checking that they
+existed, and they always did: Secure Client (observed on 5.1.19.1862) leaves them where
+they are and re-inserts its own jumps above them. Its deny-all then runs first while
+`iptables -C` still reports our rules present, so the daemon reported "in sync" over a
+bridge whose every packet was being dropped. Position is part of the check now. The test
+is "ours come first" rather than "ahead of `ciscovpn*`", so it survives Cisco renaming
+its chains, and a repair removes every accept tagged for the scope before re-inserting,
+since a stale copy left lower down would read as buried on every pass.
 
 **Is this split tunneling?** In effect yes; in Cisco's vocabulary no, since split
 tunneling there is headend-pushed and this is unilateral. Docker bridges are **repair**:

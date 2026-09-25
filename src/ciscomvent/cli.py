@@ -49,7 +49,7 @@ from .apply import (
     ActionStatus,
     Mechanism,
     execute,
-    firewall_actions,
+    firewall_reassert_actions,
     install_proto_name,
     is_root,
     owned_routes,
@@ -447,7 +447,7 @@ def cmd_apply(args: argparse.Namespace) -> int:
     print("   reaching the bridge and something is dropping them)")
     fw_actions = []
     for diag in still_failing:
-        fw_actions.extend(firewall_actions(diag.scope))
+        fw_actions.extend(firewall_reassert_actions(diag.scope))
     ok = _report(execute(fw_actions, dry_run=False))
 
     print("\nRe-probing:")
@@ -597,6 +597,11 @@ def cmd_reconcile(args: argparse.Namespace) -> int:
     for claim in plan.to_remove:
         why = "tunnel is down" if not vpn.connected else "no longer desired"
         print(f"  - release {claim.network} via {claim.device or '?'} — {why}")
+    for repair in plan.to_repair:
+        scope = repair.scope
+        where = ", ".join(repair.buried_below)
+        why = f"buried below {where}" if where else "missing"
+        print(f"  ~ restore {scope.name} ({scope.device}) — accepts {why}")
     for claim in plan.unchanged:
         print(f"  = holding {claim.network} via {claim.device}")
 

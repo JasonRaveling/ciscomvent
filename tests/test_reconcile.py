@@ -11,9 +11,10 @@ from __future__ import annotations
 import ipaddress
 import json
 
+from ciscomvent.apply import FirewallState
 from ciscomvent.config import Automation, Config
 from ciscomvent.model import Scope, ScopeKind, Subnet, VpnState
-from ciscomvent.reconcile import Claim, ReconcilePlan, desired_claims
+from ciscomvent.reconcile import Claim, ReconcilePlan, Repair, desired_claims
 
 net = ipaddress.ip_network
 addr = ipaddress.ip_address
@@ -110,6 +111,21 @@ def test_plan_reports_both_directions():
     assert "-1" in plan.summary()
 
 
+def test_a_repair_is_work_and_says_so():
+    """Held routing with accepts to restore must not read as "in sync". That
+    summary is what the journal showed while every packet was being dropped."""
+    plan = ReconcilePlan(
+        unchanged=(Claim(net("172.18.0.0/16"), BRIDGE),),
+        to_repair=(Repair(DOCKER, ("ciscovpninitial",)),),
+    )
+    assert not plan.is_noop
+    assert "in sync" not in plan.summary()
+    assert "~1 scope(s) with accepts to restore" in plan.summary()
+    assert plan.as_dict()["to_repair"] == [
+        {"scope": "docker:ciscomvent-test-net", "buried_below": ["ciscovpninitial"]}
+    ]
+
+
 def test_config_round_trips(tmp_path):
     from ciscomvent import config as config_mod
 
@@ -167,32 +183,83 @@ def test_auto_mode_never_needs_approval():
     assert Config(automation=Automation.AUTO).needs_approval("anything") is False
 
 
-def test_missing_firewall_rules_make_a_scope_need_reapplying(monkeypatch):
-    """Cisco rebuilds its chains on connect, taking our accepts with them.
-    Routing can be perfectly in sync while the rules that make it usable are
-    gone, so the rules have to be part of desired state -- otherwise the
-    reconciler reports "in sync" over a stack that does not work."""
+def test_missing_accepts_on_a_held_claim_are_a_repair(monkeypatch):
+    """Routing can be perfectly in sync while the rules that make it usable are
+    gone, so the rules have to be part of desired state, or the reconciler
+    reports "in sync" over a stack that does not work. The claim itself still
+    stands, which makes this a repair rather than a new claim."""
     import ciscomvent.reconcile as rec
 
     claim = Claim(net("172.18.0.0/16"), BRIDGE)
     monkeypatch.setattr(rec, "actual_claims", lambda: ({claim}, {claim.network}))
     monkeypatch.setattr(rec, "link_states", lambda: UP)
-    monkeypatch.setattr(rec, "installed_firewall_scopes", lambda: set())
+    monkeypatch.setattr(rec, "read_firewall_state", lambda: FirewallState())
 
     plan = rec.reconcile((DOCKER,), VPN_UP, Config())
-    assert [s.name for s in plan.to_add] == ["docker:ciscomvent-test-net"]
+    assert plan.to_add == ()
+    assert plan.to_repair == (Repair(DOCKER),)
+    assert plan.unchanged == (claim,)
     assert not plan.is_noop
 
 
-def test_routing_and_rules_both_present_is_in_sync(monkeypatch):
+def test_buried_accepts_are_a_repair_that_names_what_is_above(monkeypatch):
+    """Regression, observed live with Secure Client 5.1.19.1862. A Wi-Fi roam
+    made it re-establish the tunnel and re-insert its jumps above both accepts.
+    `iptables -C` still found them, so the reconciler reported "in sync" while
+    every packet to the bridge reached Cisco's deny-all first."""
     import ciscomvent.reconcile as rec
 
     claim = Claim(net("172.18.0.0/16"), BRIDGE)
+    buried = FirewallState(
+        present=frozenset({"docker:ciscomvent-test-net"}),
+        buried={"docker:ciscomvent-test-net": ("ciscovpninitial", "ciscovpn")},
+    )
     monkeypatch.setattr(rec, "actual_claims", lambda: ({claim}, {claim.network}))
     monkeypatch.setattr(rec, "link_states", lambda: UP)
-    monkeypatch.setattr(
-        rec, "installed_firewall_scopes", lambda: {"docker:ciscomvent-test-net"}
+    monkeypatch.setattr(rec, "read_firewall_state", lambda: buried)
+
+    plan = rec.reconcile((DOCKER,), VPN_UP, Config())
+    assert plan.to_repair == (Repair(DOCKER, ("ciscovpninitial", "ciscovpn")),)
+    assert plan.to_add == ()
+
+
+def test_a_scope_still_to_claim_is_not_repaired_ahead_of_approval(monkeypatch):
+    """A scope with one subnet held and one still to claim goes through to_add,
+    which restores its accepts once approved. Repairing it as well would install
+    accepts for the unclaimed subnet before anyone had said yes."""
+    import ciscomvent.reconcile as rec
+
+    two = Scope(
+        name="docker:two",
+        kind=ScopeKind.DOCKER,
+        device=BRIDGE,
+        subnets=(
+            Subnet(network=net("172.18.0.0/16")),
+            Subnet(network=net("172.19.0.0/16")),
+        ),
+        enabled_by_default=True,
     )
+    held = Claim(net("172.18.0.0/16"), BRIDGE)
+    monkeypatch.setattr(rec, "actual_claims", lambda: ({held}, {held.network}))
+    monkeypatch.setattr(rec, "link_states", lambda: UP)
+    monkeypatch.setattr(rec, "read_firewall_state", lambda: FirewallState())
+
+    plan = rec.reconcile((two,), VPN_UP, Config())
+    assert [s.name for s in plan.to_add] == ["docker:two"]
+    assert plan.to_repair == ()
+
+
+def test_routing_and_rules_both_in_effect_is_in_sync(monkeypatch):
+    import ciscomvent.reconcile as rec
+
+    claim = Claim(net("172.18.0.0/16"), BRIDGE)
+    healthy = FirewallState(
+        present=frozenset({"docker:ciscomvent-test-net"}),
+        installed=frozenset({"docker:ciscomvent-test-net"}),
+    )
+    monkeypatch.setattr(rec, "actual_claims", lambda: ({claim}, {claim.network}))
+    monkeypatch.setattr(rec, "link_states", lambda: UP)
+    monkeypatch.setattr(rec, "read_firewall_state", lambda: healthy)
 
     assert rec.reconcile((DOCKER,), VPN_UP, Config()).is_noop
 
@@ -205,7 +272,7 @@ def test_unreadable_firewall_does_not_trigger_reinstall(monkeypatch):
     claim = Claim(net("172.18.0.0/16"), BRIDGE)
     monkeypatch.setattr(rec, "actual_claims", lambda: ({claim}, {claim.network}))
     monkeypatch.setattr(rec, "link_states", lambda: UP)
-    monkeypatch.setattr(rec, "installed_firewall_scopes", lambda: None)
+    monkeypatch.setattr(rec, "read_firewall_state", lambda: None)
 
     assert rec.reconcile((DOCKER,), VPN_UP, Config()).is_noop
 
@@ -215,7 +282,7 @@ def test_desired_scopes_are_reported_for_rule_pruning(monkeypatch):
 
     monkeypatch.setattr(rec, "actual_claims", lambda: (set(), set()))
     monkeypatch.setattr(rec, "link_states", lambda: UP)
-    monkeypatch.setattr(rec, "installed_firewall_scopes", lambda: set())
+    monkeypatch.setattr(rec, "read_firewall_state", lambda: FirewallState())
 
     plan = rec.reconcile((DOCKER,), VPN_UP, Config())
     assert plan.desired_scopes == ("docker:ciscomvent-test-net",)

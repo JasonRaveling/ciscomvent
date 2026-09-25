@@ -18,6 +18,7 @@ from __future__ import annotations
 import ipaddress
 import logging
 
+from ciscomvent.apply import FirewallState
 from ciscomvent.config import Config
 from ciscomvent.daemon import Daemon
 from ciscomvent.discovery import DiscoveryResult
@@ -64,10 +65,10 @@ def _daemon(monkeypatch, *scopes):
     monkeypatch.setattr(
         dmn, "discover_scopes", lambda _config: DiscoveryResult(scopes=tuple(scopes))
     )
-    monkeypatch.setattr(dmn, "installed_firewall_scopes", lambda: set())
+    monkeypatch.setattr(dmn, "read_firewall_state", lambda: FirewallState())
     monkeypatch.setattr(rec, "actual_claims", lambda: (set(), set()))
     monkeypatch.setattr(rec, "link_states", lambda: UP)
-    monkeypatch.setattr(rec, "installed_firewall_scopes", lambda: set())
+    monkeypatch.setattr(rec, "read_firewall_state", lambda: FirewallState())
     return Daemon(config=config, dry_run=True)
 
 

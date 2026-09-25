@@ -17,7 +17,7 @@ from __future__ import annotations
 import ipaddress
 from dataclasses import dataclass, field, replace
 
-from .apply import ROUTE_TABLE, RULE_PRIORITY, installed_firewall_scopes
+from .apply import ROUTE_TABLE, RULE_PRIORITY, read_firewall_state
 from .config import Config
 from .errors import CommandError
 from .iproute import ip_binary, link_is_up, link_states, run_json
@@ -52,6 +52,20 @@ class Refusal:
 
 
 @dataclass(frozen=True)
+class Repair:
+    """A claim still installed whose accepts are missing, or buried below
+    someone else's rules."""
+
+    scope: Scope
+    buried_below: tuple[str, ...] = ()
+    """Targets of the rules found above the accepts. Empty means the accepts
+    were missing rather than buried."""
+
+    def as_dict(self) -> dict:
+        return {"scope": self.scope.name, "buried_below": list(self.buried_below)}
+
+
+@dataclass(frozen=True)
 class DesiredClaims:
     """What should be claimed right now, plus what was refused getting there.
 
@@ -70,6 +84,16 @@ class ReconcilePlan:
     to_remove: tuple[Claim, ...] = ()
     unchanged: tuple[Claim, ...] = ()
 
+    to_repair: tuple[Repair, ...] = ()
+    """Claims whose routing is in place but whose accepts are not in effect.
+
+    Not gated on approval the way to_add is. Only root or an approved session
+    can have installed the claim, and its accepts admit nothing wider than it
+    does, so putting them back grants nothing new. Were it gated, a daemon
+    restart (which forgets session approvals) would leave the stack broken from
+    the next time Secure Client re-established the tunnel until someone
+    answered a prompt."""
+
     desired_scopes: tuple[str, ...] = ()
     """Every scope that should be claimed right now. Lets the caller prune
     firewall rules belonging to scopes that are no longer wanted, which the
@@ -81,7 +105,7 @@ class ReconcilePlan:
 
     @property
     def is_noop(self) -> bool:
-        return not self.to_add and not self.to_remove
+        return not self.to_add and not self.to_remove and not self.to_repair
 
     def summary(self) -> str:
         parts = []
@@ -89,6 +113,8 @@ class ReconcilePlan:
             parts.append(f"+{len(self.to_add)} scope(s)")
         if self.to_remove:
             parts.append(f"-{len(self.to_remove)} stale claim(s)")
+        if self.to_repair:
+            parts.append(f"~{len(self.to_repair)} scope(s) with accepts to restore")
         if not parts:
             parts.append(f"in sync ({len(self.unchanged)} claim(s))")
         if self.refused:
@@ -102,6 +128,7 @@ class ReconcilePlan:
             "to_add": [s.name for s in self.to_add],
             "to_remove": [c.as_dict() for c in self.to_remove],
             "unchanged": [c.as_dict() for c in self.unchanged],
+            "to_repair": [r.as_dict() for r in self.to_repair],
             "refused": [r.as_dict() for r in self.refused],
         }
 
@@ -270,14 +297,15 @@ def reconcile(
     complete, touched = actual_claims()
     by_network = {c.network: c for c in complete}
 
-    # Cisco rebuilds its firewall chains on connect, which takes our accepts
-    # with them. Routing can therefore be perfectly in sync while the rules
-    # that make it usable are gone -- so the rules are part of desired state,
-    # not a one-off escalation.
-    firewall = installed_firewall_scopes() if config.firewall else None
+    # The accepts are part of desired state, not a one-off escalation, and
+    # being present is not enough. Secure Client inserts its own jumps above
+    # them each time it re-establishes the tunnel, which leaves routing in sync
+    # and the accepts deciding nothing, so they count only while in effect.
+    firewall = read_firewall_state() if config.firewall else None
 
     to_add: list[Scope] = []
     unchanged: list[Claim] = []
+    repairs: dict[str, Repair] = {}
     seen: set[str] = set()
 
     def want(scope: Scope) -> None:
@@ -287,16 +315,18 @@ def reconcile(
 
     for network, scope in desired.items():
         existing = by_network.get(network)
-        routed = existing is not None and existing.device == scope.device
-        ruled = firewall is None or scope.name in firewall
-
-        if routed and ruled:
-            unchanged.append(existing)
+        if existing is None or existing.device != scope.device:
+            # Missing, half-installed, or pointing at the wrong device (the
+            # bridge was recreated under a new name). Re-applying is idempotent
+            # either way, and puts the accepts back along with the routing.
+            want(scope)
             continue
-        # Missing, half-installed, pointing at the wrong device (the bridge was
-        # recreated under a new name), or missing its accepts. Re-applying is
-        # idempotent either way.
-        want(scope)
+
+        unchanged.append(existing)
+        if firewall is not None and scope.name not in firewall.installed:
+            repairs.setdefault(
+                scope.name, Repair(scope, firewall.buried.get(scope.name, ()))
+            )
 
     to_remove = tuple(
         sorted(
@@ -313,6 +343,10 @@ def reconcile(
         to_add=tuple(to_add),
         to_remove=to_remove,
         unchanged=tuple(unchanged),
+        # A scope with a subnet still to claim goes through to_add, which
+        # restores its accepts too. Restoring them here would install accepts
+        # for that subnet ahead of the approval it is waiting on.
+        to_repair=tuple(r for name, r in repairs.items() if name not in seen),
         desired_scopes=tuple(sorted({s.name for s in desired.values()})),
         refused=wanted.refused,
     )

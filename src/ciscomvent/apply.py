@@ -19,7 +19,7 @@ import os
 import shlex
 import shutil
 import subprocess
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 
 from . import RULE_COMMENT_PREFIX
@@ -288,6 +288,10 @@ def firewall_actions(scope: Scope) -> list[Action]:
     return path is the only thing that has to be admitted here. A container
     opening a *new* connection to a host service keeps falling through to local
     firewall policy, which is where that decision belongs.
+
+    The `-C` check keeps a repeat call from stacking duplicates, and for the
+    same reason it cannot move a rule that is present but buried. Callers that
+    need the accepts back on top use firewall_reassert_actions.
     """
     ipt = iptables_binary()
     tag = ("-m", "comment", "--comment", f"{RULE_COMMENT_PREFIX}{scope.name}")
@@ -358,6 +362,19 @@ def firewall_removal_actions(scope: str) -> list[Action]:
                 )
             )
     return actions
+
+
+def firewall_reassert_actions(scope: Scope) -> list[Action]:
+    """Layer 2 for ``scope``, put back at the top of INPUT and OUTPUT.
+
+    Every accept tagged with the scope comes out first, read from the live
+    table so that duplicates and rules left on a recreated bridge's old name go
+    too, and then the wanted set goes back in at line 1. Deleting only the
+    exact rules being inserted would leave those stragglers where they were,
+    and a tagged rule left below someone else's reads as buried on the next
+    pass, and on every pass after it.
+    """
+    return firewall_removal_actions(scope.name) + firewall_actions(scope)
 
 
 def _run(argv: tuple[str, ...], timeout: float = 10.0) -> subprocess.CompletedProcess:
@@ -504,23 +521,90 @@ def parse_rule_comment(spec: str) -> str | None:
     return None
 
 
-def installed_firewall_scopes() -> set[str] | None:
-    """Scopes with both accepts present, or None if the table cannot be read.
+def _rule_target(spec: str) -> str:
+    """What an `iptables -S` rule jumps to, which is how the journal names it."""
+    tokens = shlex.split(spec)
+    for flag in ("-j", "-g"):
+        if flag in tokens[:-1]:
+            return tokens[tokens.index(flag) + 1]
+    return " ".join(tokens[2:])
+
+
+@dataclass(frozen=True)
+class FirewallState:
+    """Our accepts in OUTPUT and INPUT, and where they sit.
+
+    Present is not the same as in effect. An ACCEPT decides only the packets
+    its chain reaches, and Secure Client inserts its own jumps at the top of
+    both chains every time it re-establishes the tunnel. Its deny-all then runs
+    before our accepts, while `iptables -C` still finds them and reports them
+    present.
+    """
+
+    present: frozenset[str] = frozenset()
+    """Scopes with an accept in either chain, wherever it sits. This is what
+    pruning goes by: a buried accept still has to go when its claim does."""
+
+    installed: frozenset[str] = frozenset()
+    """Scopes with accepts in both chains and none of them below a rule we do
+    not own."""
+
+    buried: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    """Scope to the targets of the rules above its accepts, so the journal can
+    name what took precedence."""
+
+
+def firewall_state(listings: dict[str, str]) -> FirewallState:
+    """Our accepts and their position, from `iptables -S` output per chain.
+
+    The test is "ours come first", not "ahead of the ciscovpn jumps". First is
+    where firewall_actions inserts, and it stays true whatever Cisco names its
+    chains in a later release, and whichever tool it was that got above us.
+    """
+    chains: dict[str, set[str]] = {}
+    buried: dict[str, list[str]] = {}
+
+    for chain, listing in listings.items():
+        above: list[str] = []
+        for line in listing.splitlines():
+            if not line.startswith("-A "):
+                continue
+            scope = parse_rule_comment(line)
+            if scope is None:
+                above.append(_rule_target(line))
+                continue
+            chains.setdefault(scope, set()).add(chain)
+            if above:
+                names = buried.setdefault(scope, [])
+                for target in above:
+                    if target not in names:
+                        names.append(target)
+
+    return FirewallState(
+        present=frozenset(chains),
+        installed=frozenset(
+            scope
+            for scope, seen in chains.items()
+            if {"OUTPUT", "INPUT"} <= seen and scope not in buried
+        ),
+        buried={scope: tuple(names) for scope, names in buried.items()},
+    )
+
+
+def read_firewall_state() -> FirewallState | None:
+    """Our accepts as the kernel has them now, or None if it cannot be read.
 
     None matters: reading iptables needs root, and an unprivileged caller must
     not conclude the rules are missing and plan to reinstall them.
     """
     ipt = iptables_binary()
-    chains: dict[str, set[str]] = {}
+    listings: dict[str, str] = {}
     for chain in ("OUTPUT", "INPUT"):
         proc = _run((ipt, "-S", chain))
         if proc.returncode != 0:
             return None
-        for line in proc.stdout.splitlines():
-            scope = parse_rule_comment(line)
-            if scope:
-                chains.setdefault(scope, set()).add(chain)
-    return {s for s, seen in chains.items() if {"OUTPUT", "INPUT"} <= seen}
+        listings[chain] = proc.stdout
+    return firewall_state(listings)
 
 
 def delete_argv_for_rule(spec: str, binary: str | None = None) -> tuple[str, ...]:

@@ -19,6 +19,8 @@ from ciscomvent.apply import (
     RULE_PRIORITY,
     delete_argv_for_rule,
     firewall_actions,
+    firewall_reassert_actions,
+    firewall_state,
     policy_actions,
     route_actions,
 )
@@ -278,6 +280,134 @@ def test_rule_deletion_preserves_multiword_comments():
     spec = '-A OUTPUT -o br0 -m comment --comment "ciscomvent:a b" -j ACCEPT'
     argv = delete_argv_for_rule(spec, "/usr/sbin/iptables")
     assert "ciscomvent:a b" in argv
+
+
+# The order `iptables -L` showed on a live host once Secure Client 5.1.19.1862
+# had re-established the tunnel after a Wi-Fi roam: its four jumps back at the
+# top of both chains, above the accepts ciscomvent had put at line 1.
+CISCO_JUMPS = ("-j ciscovpninitial", "-j ciscovpn", "-j ciscovpnfw", "-j ciscovpnfinal")
+LIVE_OUT = (
+    "-d 172.18.0.0/16 -o br-c423d4cd5b55 -m comment "
+    '--comment "ciscomvent:docker:bsu-network" -j ACCEPT'
+)
+LIVE_IN = (
+    "-s 172.18.0.0/16 -d 172.18.0.1/32 -i br-c423d4cd5b55 -m conntrack "
+    "--ctstate RELATED,ESTABLISHED -m comment "
+    '--comment "ciscomvent:docker:bsu-network" -j ACCEPT'
+)
+
+
+def _listing(chain: str, *rules: str) -> str:
+    """`iptables -S <chain>` output: the policy line, then the rules in order."""
+    return "\n".join([f"-P {chain} ACCEPT", *(f"-A {chain} {rule}" for rule in rules)])
+
+
+def test_accepts_below_someone_elses_rule_are_buried_not_installed():
+    """Regression: the check this replaced asked only whether the accepts
+    existed. They did, below Cisco's deny-all, and the daemon reported "in sync"
+    while every packet to the bridge was being dropped."""
+    state = firewall_state(
+        {
+            "OUTPUT": _listing("OUTPUT", *CISCO_JUMPS, LIVE_OUT, "-j LIBVIRT_OUT"),
+            "INPUT": _listing("INPUT", *CISCO_JUMPS, LIVE_IN, "-j LIBVIRT_INP"),
+        }
+    )
+
+    assert "docker:bsu-network" not in state.installed
+    assert state.buried["docker:bsu-network"] == (
+        "ciscovpninitial",
+        "ciscovpn",
+        "ciscovpnfw",
+        "ciscovpnfinal",
+    )
+    # Still ours wherever it sits, so pruning still finds it.
+    assert "docker:bsu-network" in state.present
+
+
+def test_accepts_above_every_foreign_rule_are_installed():
+    state = firewall_state(
+        {
+            "OUTPUT": _listing("OUTPUT", LIVE_OUT, *CISCO_JUMPS, "-j LIBVIRT_OUT"),
+            "INPUT": _listing("INPUT", LIVE_IN, *CISCO_JUMPS, "-j LIBVIRT_INP"),
+        }
+    )
+    assert state.installed == {"docker:bsu-network"}
+    assert state.buried == {}
+
+
+def test_our_own_rules_do_not_bury_each_other():
+    """Every scope inserts at line 1, so several share the top in whatever
+    order they went in. Only a rule we do not own counts as above us."""
+    tag = '-m comment --comment "ciscomvent:docker:other" -j ACCEPT'
+    state = firewall_state(
+        {
+            "OUTPUT": _listing("OUTPUT", f"-o br-0123456789ab {tag}", LIVE_OUT),
+            "INPUT": _listing("INPUT", LIVE_IN, f"-i br-0123456789ab {tag}"),
+        }
+    )
+    assert state.installed == {"docker:bsu-network", "docker:other"}
+
+
+def test_an_accept_in_one_chain_only_is_not_installed():
+    state = firewall_state(
+        {"OUTPUT": _listing("OUTPUT", LIVE_OUT), "INPUT": _listing("INPUT")}
+    )
+    assert state.installed == frozenset()
+    assert state.present == {"docker:bsu-network"}
+
+
+def test_a_stale_copy_below_a_foreign_rule_still_reads_as_buried():
+    """One accept on top does not make the scope healthy while another tagged
+    copy, such as one left on a recreated bridge's old name, sits below Cisco's
+    jumps. It is why reasserting clears every tagged rule, not only its own."""
+    stale = LIVE_OUT.replace("br-c423d4cd5b55", "br-000000000000")
+    state = firewall_state(
+        {
+            "OUTPUT": _listing("OUTPUT", LIVE_OUT, *CISCO_JUMPS, stale),
+            "INPUT": _listing("INPUT", LIVE_IN, *CISCO_JUMPS),
+        }
+    )
+    assert "docker:bsu-network" in state.buried
+    assert "docker:bsu-network" not in state.installed
+
+
+def test_reassert_clears_every_tagged_rule_then_inserts_at_the_top(monkeypatch):
+    """firewall_actions alone cannot move a buried accept, because its `-C`
+    check reports it present. Reasserting removes everything tagged for the
+    scope first, stale device names included, and nothing that is not ours."""
+    import subprocess
+
+    import ciscomvent.apply as apply_mod
+
+    tag = f'-m comment --comment "{RULE_COMMENT_PREFIX}{SCOPE.name}" -j ACCEPT'
+    listings = {
+        "OUTPUT": _listing(
+            "OUTPUT",
+            *CISCO_JUMPS,
+            f"-d 172.18.0.0/16 -o {FAKE_DEV} {tag}",
+            f"-d 172.18.0.0/16 -o br-oldbridge000 {tag}",
+            LIVE_OUT,
+        ),
+        "INPUT": _listing(
+            "INPUT", *CISCO_JUMPS, f"-s 172.18.0.0/16 -i {FAKE_DEV} {tag}"
+        ),
+    }
+
+    def fake_run(argv, timeout=10.0):
+        assert argv[1] == "-S", argv
+        return subprocess.CompletedProcess(argv, 0, stdout=listings[argv[2]], stderr="")
+
+    monkeypatch.setattr(apply_mod, "_run", fake_run)
+    actions = firewall_reassert_actions(SCOPE)
+
+    assert [a.apply_argv[1] for a in actions] == ["-D", "-D", "-D", "-I", "-I"]
+    deleted = [" ".join(a.apply_argv) for a in actions[:3]]
+    assert all(f"{RULE_COMMENT_PREFIX}{SCOPE.name}" in line for line in deleted)
+    assert any("br-oldbridge000" in line for line in deleted)
+    # Another scope's accept and Cisco's jumps stay exactly where they are.
+    assert not any("docker:bsu-network" in line for line in deleted)
+    assert not any("ciscovpn" in line for line in deleted)
+    assert [a.apply_argv[2:4] for a in actions[3:]] == [("OUTPUT", "1"), ("INPUT", "1")]
 
 
 def test_nothing_targets_cisco_chains():

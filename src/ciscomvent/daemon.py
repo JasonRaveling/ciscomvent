@@ -35,13 +35,13 @@ from dataclasses import dataclass, field
 from . import __version__
 from .apply import (
     execute,
-    firewall_actions,
+    firewall_reassert_actions,
     firewall_removal_actions,
-    installed_firewall_scopes,
     is_root,
     owned_routes,
     owned_rules,
     policy_actions,
+    read_firewall_state,
     removal_actions,
 )
 from .config import CONFIG_PATH, Automation, Config
@@ -212,11 +212,12 @@ class Daemon:
             self._run(removal_actions(str(claim.network), claim.device), "remove")
 
         if self.config.firewall:
-            # Accepts for scopes we no longer claim -- including every scope
-            # once the tunnel drops -- have to go too, or they outlive the
-            # routing they existed to support.
-            installed = installed_firewall_scopes() or set()
-            for name in sorted(installed - set(plan.desired_scopes)):
+            # Accepts for scopes we no longer claim have to go too, including
+            # every scope once the tunnel drops, or they outlive the routing
+            # they existed to support. Buried ones count: they are still ours.
+            state = read_firewall_state()
+            present = state.present if state else frozenset()
+            for name in sorted(present - set(plan.desired_scopes)):
                 self._run(firewall_removal_actions(name), f"unclaim {name}")
 
         allowed, blocked = [], []
@@ -231,8 +232,23 @@ class Daemon:
                 # Both layers together. H1 is confirmed: after a reconnect,
                 # correct routing alone leaves traffic dropped, so the accepts
                 # are part of the fix rather than a fallback.
-                actions += firewall_actions(scope)
+                actions += firewall_reassert_actions(scope)
             self._run(actions, f"claim {scope.name}")
+
+        # Never gated on approval. ReconcilePlan.to_repair says why.
+        for repair in plan.to_repair:
+            name = repair.scope.name
+            if repair.buried_below:
+                log.info(
+                    "accepts for %s were buried below %s; moving them back to the top",
+                    name,
+                    ", ".join(repair.buried_below),
+                )
+            else:
+                log.info("accepts for %s were missing; restoring them", name)
+            self._run(
+                firewall_reassert_actions(repair.scope), f"restore accepts for {name}"
+            )
 
         with self._lock:
             self.pending_approval = [s.name for s in blocked]
