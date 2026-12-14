@@ -16,6 +16,8 @@ from __future__ import annotations
 
 import gc
 import os
+import subprocess
+import sys
 
 import pytest
 
@@ -537,3 +539,100 @@ def test_the_applet_names_the_menu_entry_as_its_app_id(qt_app):
     assert qt_app.desktopFileName() == LAUNCHER_PATH.stem
     # What the tray's settings page lists the applet as; it was "__main__.py".
     assert qt_app.applicationName() == "ciscomvent"
+
+
+# -- single instance ---------------------------------------------------------
+#
+# The lock is tested without Qt in test_gui_instance.py. These are about what
+# main() does with its answer, so they run the real one in a child process: a
+# second QApplication cannot be built inside this one.
+
+LAUNCH = """
+import sys
+
+from PyQt5.QtWidgets import QMessageBox, QSystemTrayIcon
+
+from ciscomvent.gui import app
+
+
+def box(parent, title, text):
+    print("box: " + text, flush=True)
+    return QMessageBox.Ok
+
+
+def no_tray():
+    print("reached the tray", flush=True)
+    return False
+
+
+QMessageBox.information = staticmethod(box)
+# Ends a launch that got past the check, where main() would otherwise go on
+# into the event loop and never return.
+QSystemTrayIcon.isSystemTrayAvailable = staticmethod(no_tray)
+sys.exit(app.main(["ciscomvent"]))
+"""
+
+
+@pytest.fixture
+def launch(tmp_path, monkeypatch):
+    """Start the applet for real, against a runtime directory of our own."""
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
+    # So the child can import whatever this process can.
+    monkeypatch.setenv("PYTHONPATH", os.pathsep.join(sys.path))
+
+    def run() -> subprocess.CompletedProcess:
+        return subprocess.run(
+            [sys.executable, "-c", LAUNCH],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+
+    return run
+
+
+needs_a_desktop_user = pytest.mark.skipif(
+    os.geteuid() == 0, reason="the applet refuses to start as root, before this"
+)
+
+
+@needs_a_desktop_user
+def test_a_second_launch_says_one_is_running_and_stops(launch):
+    """In a box as well as on stderr: started from the menu there is no
+    terminal, and an applet that quietly did nothing would look broken. It has
+    to stop before the tray is touched, or the second icon it exists to
+    prevent would flash up first."""
+    from ciscomvent.gui import instance
+
+    first = instance.claim()
+    try:
+        proc = launch()
+    finally:
+        os.close(first)
+
+    assert proc.returncode == 1
+    assert proc.stdout.startswith("box: The ciscomvent applet is already running.")
+    assert "system tray" in proc.stdout  # where to find the one that is
+    assert "reached the tray" not in proc.stdout
+    assert "already running" in proc.stderr
+
+
+@needs_a_desktop_user
+def test_the_first_launch_is_let_through(launch):
+    """The other direction, and the worse one to get wrong: a check that
+    refused everybody would leave no applet at all."""
+    proc = launch()
+
+    assert "box:" not in proc.stdout
+    assert "reached the tray" in proc.stdout
+
+
+def test_a_lock_that_cannot_be_tried_does_not_cost_the_applet(monkeypatch, capsys):
+    """Fails open, and says so. With no runtime directory there is no telling
+    whether an applet is running, and a second tray icon is a far smaller
+    problem than no applet."""
+    monkeypatch.delenv("XDG_RUNTIME_DIR", raising=False)
+
+    assert app_mod.refuse_duplicate() is None
+    assert "XDG_RUNTIME_DIR" in capsys.readouterr().err

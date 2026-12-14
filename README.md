@@ -223,6 +223,10 @@ refuses to start. Under Wayland the title-bar and taskbar icon is not the applet
 set, since the compositor draws the icon named by the menu entry `sudo ciscomvent
 install` writes, so it is the plain mark there.
 
+One applet runs per user. Starting a second shows a message that one is already running
+and exits, rather than adding a second tray icon with its own notifications and
+password prompts.
+
 The tray icon carries state at a glance (grey disconnected or daemon unreachable, green
 healthy, amber needs you or not yet claimed, red claimed but still broken), with a dot
 badge so it does not rely on color alone. Right-click gives *Status*, **Restart

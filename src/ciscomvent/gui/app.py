@@ -82,7 +82,7 @@ from .. import (
 )
 from ..apply import LAYER_FIREWALL, RULE_PRIORITY
 from ..service import LAUNCHER_PATH
-from . import escalate
+from . import escalate, instance
 from .state import COLOURS, Health, Summary, summarize, tooltip
 
 ROW_COLOURS = {
@@ -940,6 +940,34 @@ def refuse_root() -> str | None:
     )
 
 
+def refuse_duplicate() -> str | None:
+    """One applet per user: what to tell a second one, or None for the first.
+
+    Not a query to repeat. Returning None means this process now holds the
+    lock, and keeps it until it exits.
+
+    Fails open. A lock that cannot be tried says nothing about whether an
+    applet is running, and refusing on it would cost the user the applet over
+    what is at worst a second tray icon.
+    """
+    try:
+        instance.claim()
+    except instance.AlreadyRunning:
+        return (
+            "The ciscomvent applet is already running.\n\n"
+            "Look for its icon in the system tray, where a click opens the "
+            "window. If it is not showing, it may be among the tray's hidden "
+            "icons."
+        )
+    except OSError as exc:
+        print(
+            f"warning: could not check for another running applet ({exc}); "
+            "starting anyway",
+            file=sys.stderr,
+        )
+    return None
+
+
 def identify(app: QApplication) -> None:
     """Tell the desktop which program this is.
 
@@ -969,6 +997,17 @@ def main(argv: list[str] | None = None) -> int:
     # Wayland compositor draws the icon named by the desktop entry identify()
     # points it at, and ignores what the client sets.
     app.setWindowIcon(make_icon(COLOURS[Health.UNKNOWN]))
+
+    # Before the tray exists, so a second launch never shows a second icon.
+    message = refuse_duplicate()
+    if message:
+        print(f"error: {message}", file=sys.stderr)
+        # Started from the menu there is no terminal to read that on, hence
+        # the box. Qt's loop would sit on Ctrl+C until it was dismissed, and
+        # with nothing here to clean up the default action is the right one.
+        signal.signal(signal.SIGINT, signal.SIG_DFL)
+        QMessageBox.information(None, "ciscomvent", message)
+        return 1
 
     if not QSystemTrayIcon.isSystemTrayAvailable():
         print("No system tray available on this desktop.", file=sys.stderr)
